@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arvest · Panoptic</title>
+<link rel="icon" href="logo.svg">
+<style>
+  :root {
+    --arvest: #800080;
+    --arvest-light: #f6e9f6;
+    --text: #1f2328;
+    --muted: #6b7280;
+    --border: #e3e5e8;
+    --bg: #fafafa;
+    --ok: #1a7f37;
+    --error: #c62828;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex; flex-direction: column;
+    font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    color: var(--text); background: var(--bg);
+  }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 10px 18px;
+    background: #fff; border-bottom: 1px solid var(--border);
+  }
+  header img { width: 34px; height: 34px; }
+  header h1 { margin: 0; font-size: 16px; font-weight: 600; }
+  header .project { color: var(--muted); font-weight: 400; }
+  header .account { margin-left: auto; color: var(--muted); display: flex; gap: 10px; align-items: center; }
+  .link { color: var(--arvest); cursor: pointer; }
+  .link:hover { text-decoration: underline; }
+  main { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px; }
+  .message { margin: 10px 18px 0; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--error);
+             border-radius: 4px; background: #fff; }
+  .message.ok { border-left-color: var(--ok); }
+  form.login { max-width: 360px; margin: 24px auto; padding: 20px; background: #fff; border: 1px solid var(--border); border-radius: 8px; }
+  form.login p { margin: 0 0 14px; color: var(--muted); }
+  label { display: block; margin-bottom: 4px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .02em; }
+  input[type=email], input[type=password] {
+    width: 100%; padding: 8px 10px; margin-bottom: 14px; border: 1px solid var(--border); border-radius: 4px; font: inherit;
+  }
+  input:focus { outline: none; border-color: var(--arvest); }
+  button {
+    padding: 7px 16px; border: 1px solid var(--arvest); border-radius: 4px; background: var(--arvest); color: #fff;
+    font: inherit; font-weight: 500; cursor: pointer;
+  }
+  button:disabled { opacity: .45; cursor: default; }
+  .crumbs { margin-bottom: 14px; color: var(--muted); }
+  .crumbs span { cursor: pointer; }
+  .crumbs span:hover { color: var(--arvest); }
+  .crumbs span:last-child { color: var(--text); font-weight: 600; cursor: default; }
+  .crumbs i { margin: 0 6px; font-style: normal; }
+  .folders { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 8px; margin-bottom: 18px; }
+  .folder { display: flex; gap: 8px; align-items: center; padding: 8px 12px; background: #fff; border: 1px solid var(--border);
+            border-radius: 6px; cursor: pointer; }
+  .folder:hover { border-color: var(--arvest); color: var(--arvest); }
+  .folder .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .folder .count { color: var(--muted); font-size: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 14px; }
+  .item { padding: 4px; border: 2px solid transparent; border-radius: 6px; cursor: pointer; }
+  .item:hover { background: #fff; }
+  .item.selected { border-color: var(--arvest); background: var(--arvest-light); }
+  .item.imported { opacity: .5; cursor: default; }
+  .thumb { position: relative; aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
+           background: #eef0f2; border-radius: 4px; overflow: hidden; }
+  .thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  .badge { position: absolute; top: 5px; right: 5px; width: 20px; height: 20px; border-radius: 50%;
+           display: flex; align-items: center; justify-content: center; color: #fff; font-size: 12px; }
+  .selected .badge { background: var(--arvest); }
+  .imported .badge { background: var(--ok); }
+  .pages { position: absolute; bottom: 4px; right: 4px; padding: 0 5px; border-radius: 3px; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; }
+  .title { margin-top: 5px; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  footer { display: flex; align-items: center; gap: 14px; padding: 10px 18px; background: #fff; border-top: 1px solid var(--border); }
+  footer .spacer { flex: 1; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <img src="logo.svg" alt="Arvest">
+  <h1>Add from Arvest <span class="project" id="project"></span></h1>
+  <div class="account hidden" id="account">
+    <span id="who"></span>
+    <span class="link" id="logout">Disconnect</span>
+  </div>
+</header>
+<div class="message hidden" id="message"></div>
+
+<form class="login hidden" id="login">
+  <p>Connect with your Arvest account (arvest.app).</p>
+  <label for="email">Email</label>
+  <input type="email" id="email" autocomplete="username" required>
+  <label for="password">Password</label>
+  <input type="password" id="password" autocomplete="current-password" required>
+  <button type="submit" id="connect">Connect</button>
+</form>
+
+<main class="hidden" id="browser">
+  <div class="crumbs" id="crumbs"></div>
+  <div class="folders" id="folders"></div>
+  <div class="grid" id="grid"></div>
+  <div class="empty hidden" id="empty">No photo documents here.</div>
+</main>
+
+<footer class="hidden" id="footer">
+  <span class="link" id="all"></span>
+  <span class="spacer"></span>
+  <span id="hint"></span>
+  <button id="add" disabled>Add to the project</button>
+</footer>
+
+<script>
+const $ = id => document.getElementById(id)
+let listing = null
+let selected = new Set()
+let busy = false
+
+function show(text, ok) {
+  const m = $('message')
+  m.textContent = text || ''
+  m.classList.toggle('hidden', !text)
+  m.classList.toggle('ok', !!ok)
+}
+
+async function api(route, body) {
+  const res = await fetch('api/' + route, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+  })
+  const data = await res.json().catch(() => ({ message: res.statusText }))
+  if (!res.ok) throw new Error(data.message || res.statusText)
+  return data
+}
+
+function setStatus(s) {
+  $('project').textContent = s.project ? '→ ' + s.project : ''
+  $('login').classList.toggle('hidden', s.connected)
+  $('browser').classList.toggle('hidden', !s.connected)
+  $('footer').classList.toggle('hidden', !s.connected)
+  $('account').classList.toggle('hidden', !s.connected)
+  $('who').textContent = s.account || ''
+  if (!s.connected && s.message) show(s.message)
+}
+
+async function load() {
+  try {
+    const s = await api('status')
+    setStatus(s)
+    if (s.connected) await browse('')
+  } catch (e) { show(e.message) }
+}
+
+async function browse(folder) {
+  busy = true
+  $('crumbs').textContent = 'Reading your documents…'
+  try {
+    listing = await api('browse', { folder })
+    selected = new Set()
+    render()
+  } catch (e) {
+    show(e.message)
+    const s = await api('status').catch(() => null)
+    if (s && !s.connected) setStatus(s)
+  } finally { busy = false }
+}
+
+function render() {
+  const crumbs = $('crumbs')
+  crumbs.textContent = ''
+  listing.parents.forEach((p, i) => {
+    if (i) { const sep = document.createElement('i'); sep.textContent = '›'; crumbs.append(sep) }
+    const s = document.createElement('span')
+    s.textContent = p.name
+    s.onclick = () => browse(p.path)
+    crumbs.append(s)
+  })
+
+  const folders = $('folders')
+  folders.textContent = ''
+  for (const f of listing.folders) {
+    const d = document.createElement('div')
+    d.className = 'folder'
+    d.innerHTML = '<span>📁</span><span class="name"></span><span class="count"></span>'
+    d.querySelector('.name').textContent = f.name
+    d.querySelector('.count').textContent = f.count
+    d.onclick = () => browse(f.path)
+    folders.append(d)
+  }
+
+  const grid = $('grid')
+  grid.textContent = ''
+  for (const it of listing.items) {
+    const d = document.createElement('div')
+    d.className = 'item' + (it.imported ? ' imported' : '') + (selected.has(it.id) ? ' selected' : '')
+    d.title = it.imported ? 'Already in this project' : it.name
+    d.innerHTML = '<div class="thumb"><img loading="lazy" alt=""><span class="badge"></span></div><div class="title"></div>'
+    d.querySelector('img').src = 'thumb?id=' + encodeURIComponent(it.id)
+    d.querySelector('.title').textContent = it.name
+    d.querySelector('.badge').textContent = it.imported || selected.has(it.id) ? '✓' : ''
+    if (!it.imported && !selected.has(it.id)) d.querySelector('.badge').style.display = 'none'
+    if (it.pages > 1) {
+      const p = document.createElement('span'); p.className = 'pages'; p.textContent = it.pages + ' pages'
+      d.querySelector('.thumb').append(p)
+    }
+    d.onclick = () => {
+      if (it.imported) return
+      selected.has(it.id) ? selected.delete(it.id) : selected.add(it.id)
+      render()
+    }
+    grid.append(d)
+  }
+  $('empty').classList.toggle('hidden', listing.items.length + listing.folders.length > 0)
+
+  const free = listing.items.filter(i => !i.imported)
+  const all = free.length && free.every(i => selected.has(i.id))
+  $('all').textContent = free.length ? (all ? 'Select none' : 'Select all') : ''
+  $('all').onclick = () => { free.forEach(i => all ? selected.delete(i.id) : selected.add(i.id)); render() }
+  $('add').disabled = !selected.size
+  $('add').textContent = selected.size ? `Add ${selected.size} to the project` : 'Add to the project'
+}
+
+$('login').onsubmit = async ev => {
+  ev.preventDefault()
+  $('connect').disabled = true
+  try {
+    const s = await api('login', { email: $('email').value, password: $('password').value })
+    $('password').value = ''
+    show('')
+    setStatus(s)
+    if (s.connected) await browse('')
+  } catch (e) { show(e.message) } finally { $('connect').disabled = false }
+}
+
+$('logout').onclick = async () => { setStatus(await api('logout')); show('') }
+
+$('add').onclick = async () => {
+  if (!selected.size) return
+  $('add').disabled = true
+  try {
+    const n = selected.size
+    await api('import', { ids: [...selected] })
+    show(`Adding ${n} document${n > 1 ? 's' : ''} to the project: Panoptic's tasks show the progress.`, true)
+    const folder = listing.folder
+    setTimeout(() => browse(folder), 6000)
+  } catch (e) { show(e.message); $('add').disabled = false }
+}
+
+load()
+</script>
+</body>
+</html>
