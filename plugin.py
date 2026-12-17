@@ -5,16 +5,17 @@ import os
 import re
 import threading
 import webbrowser
+from enum import Enum
 from pathlib import Path
 from urllib.parse import urlparse
 
 from panoptic.core.databases.data.models import DataCommit, Sha1Value
-from panoptic.core.databases.media.models import VectorType
 from panoptic.core.plugin.plugin import APlugin
 from panoptic.core.task.task import Task
 from panoptic.models.action_models import ActionContext, ActionResult, Notif, NotifType, PropertyId
 
 from . import panoptic_bridge as bridge
+from . import recorder
 from .arvest_session import SHA1_MARK, ArvestError, get_session
 from .web import PageServer
 
@@ -44,15 +45,23 @@ def _ext(url: str, data: bytes) -> str:
     return sniff.get(data[:2], '.jpg')
 
 
+class Source(Enum):
+    """What Send to Arvest writes in the documents' data (the values show in Panoptic's drop-down)."""
+    clusters = 'Clusters'
+    property = 'Property'
+    search = 'Semantic search'
+    map = 'Spatial view position'
+
+
 def _error(message: str) -> ActionResult:
     return ActionResult(notifs=[Notif(type=NotifType.ERROR, name='Arvest', message=message)])
 
 
 class ArvestPlugin(APlugin):
-    """Your Arvest (arvest.app) account in Panoptic. "Open Arvest" (below, or Execute) opens a page to connect,
-    browse your photo documents and add some to this project. From the Execute menu of a selection: "Send to
-    Arvest" writes a property (saved clusters, tags, numbers…) in your documents' data, "Send a semantic search
-    to Arvest" its scores, "Send spatial view positions to Arvest" the x and y the spatial view shows."""
+    """Your Arvest (arvest.app) account in Panoptic. "Open Arvest" (below) opens a page to connect, browse your
+    photo documents and add some to this project. "Send to Arvest" (the selection bar's Execute) writes, in the
+    selected images' Arvest documents' data: their clusters, a property, the scores of the last semantic search,
+    or their positions in the spatial view."""
 
     def __init__(self, name: str, project, plugin_path: str):
         super().__init__(name=name, project=project, plugin_path=plugin_path)
@@ -60,14 +69,19 @@ class ArvestPlugin(APlugin):
         self._lock = threading.Lock()
         self._links: dict = {}   # sha1 -> the document's Arvest page, written after the import
         self.page = PageServer(self)
+        self.recorder = recorder.watch(self.project._actions, self._sha1s_of)
         self.project.on_import_complete(self._on_import)
-        self._action(self.open_arvest, ['settings', 'execute'], 'Open Arvest')
-        self._action(self.send_to_arvest, ['execute'], 'Send to Arvest')
-        self._action(self.send_semantic_search, ['execute'], 'Send a semantic search to Arvest')
-        self._action(self.send_map_positions, ['execute'], 'Send spatial view positions to Arvest')
+        self._action(self.open_arvest, ['settings'], 'Open Arvest')
+        self._action(self.send_to_arvest, ['execute'], 'Send to Arvest', visible_if={
+            'property': {'source': [Source.property.value]},
+            'map_name': {'source': [Source.map.value]},
+        })
 
-    def _action(self, fn, hooks, label):
-        desc = self.add_action_easy(fn, hooks)
+    def _sha1s_of(self, instance_ids) -> dict:
+        return {i.id: i.sha1 for i in self.project.get_instances(id=list(instance_ids))}
+
+    def _action(self, fn, hooks, label, visible_if=None):
+        desc = self.add_action_easy(fn, hooks, visible_if=visible_if)
         desc.label = label
 
     def _stop(self):
@@ -151,11 +165,11 @@ class ArvestPlugin(APlugin):
     def _check_session(self):
         """An error result when not connected to Arvest, else None."""
         if not self.session.status()['connected']:
-            return _error('Connect to Arvest first: "Open Arvest" (Execute, or this plugin\'s settings).')
+            return _error('Connect to Arvest first: "Open Arvest", in Settings › Extensions › PanopticArvest.')
         try:
             self.session.client()
         except ArvestError as e:
-            return _error(f'{e} ("Open Arvest": Execute, or this plugin\'s settings)')
+            return _error(f'{e} ("Open Arvest", in Settings › Extensions › PanopticArvest)')
         return None
 
     def _send(self, context, values: dict, folder: str, add_missing: bool, what: str) -> ActionResult:
@@ -163,95 +177,86 @@ class ArvestPlugin(APlugin):
                                               add_missing, what))
         return ActionResult(task_id=task.id)
 
-    def send_to_arvest(self, context: ActionContext, property: PropertyId = None, dimension: str = '',
-                       folder: str = 'Panoptic', add_missing: bool = True) -> ActionResult:
-        """Send these images to Arvest, with a property's value in each one's data (Arvest's Data tab)
-        @property: the property to send: saved clusters ("Save the clusters in a new property") give each cluster's number
-        @dimension: name of the data field in Arvest (empty: the property's name)
+    def send_to_arvest(self, context: ActionContext, source: Source = Source.clusters, property: PropertyId = None,
+                       map_name: str = '', name: str = '', folder: str = 'Panoptic',
+                       add_missing: bool = True) -> ActionResult:
+        """Write a value in the selected images' Arvest documents' data (Arvest's Data tab)
+        @source: what to write: the clusters shown (their numbers), a property, the last semantic search's scores, or x and y in the spatial view
+        @property: the property to send
+        @map_name: the map, if spatial views show different ones (empty: the one shown)
+        @name: data field name in Arvest (empty: cluster, the property's or map's name, or semantic_search_<search>)
         @folder: Arvest folder for the images not in Arvest yet
         @add_missing: add the images that are not in Arvest yet as documents (else they are skipped)
         """
         if not context.instance_ids:
-            return _error('Select the images to send first, then use the selection\'s Execute.')
+            return _error('Select the images to send first, then use Execute in the selection bar.')
         if (problem := self._check_session()) is not None:
             return problem
+        source = Source(source)
+        name = (name or '').strip()
+        try:
+            if source == Source.clusters:
+                values, what = self._cluster_values(context, name)
+            elif source == Source.search:
+                values, what = self._search_values(context, name)
+            elif source == Source.map:
+                values, what = self._map_values(context, (map_name or '').strip(), name)
+            else:
+                values, what = self._property_values(context, property, name)
+        except ArvestError as e:
+            return _error(str(e))
+        return self._send(context, values, folder, add_missing, what)
+
+    def _cluster_values(self, context, name):
+        """The clusters Panoptic shows (its last clusterings): not computed again here."""
+        clusters = self.recorder.clusters.values(context.instance_ids)
+        if not clusters:
+            raise ArvestError('None of the selected images is in a cluster: cluster them in Panoptic first '
+                              '(a group\'s Cluster button), then send again.')
+        name = name or 'cluster'
+        sha1_of = self._sha1s_of(clusters)
+        values = {}
+        for iid, number in clusters.items():
+            values.setdefault(sha1_of[iid], {name: number})
+        return values, f'clusters as "{name}"'
+
+    def _property_values(self, context, property, name):
         prop = next(iter(self.project.get_properties(id=property)), None) if property is not None else None
         if prop is None:
-            return _error('Choose the property to send.')
-        name = (dimension or '').strip() or prop.name
+            raise ArvestError('Choose the property to send.')
+        name = name or prop.name
         instances = self.project.get_instances(id=context.instance_ids)
         values = {sha1: {name: v} for sha1, v in bridge.property_values(self.project, prop, instances).items()}
-        return self._send(context, values, folder, add_missing, f'{prop.name} as "{name}"')
+        return values, f'{prop.name} as "{name}"'
 
-    def send_semantic_search(self, context: ActionContext, vec_type: VectorType, text: str = '',
-                             min_similarity: float = 0.0, dimension: str = '', folder: str = 'Panoptic',
-                             add_missing: bool = True) -> ActionResult:
-        """Search these images by text (as the search bar does), and send each one's score to Arvest
-        @vec_type: vector space to search in
-        @text: the search
-        @min_similarity: images scoring less get no value
-        @dimension: name of the data field in Arvest (empty: semantic_search_ and the search)
-        @folder: Arvest folder for the images not in Arvest yet
-        @add_missing: add the images that are not in Arvest yet as documents (else they are skipped)
-        """
-        text = (text or '').strip()
-        if not text:
-            return _error('Give the search.')
-        if not context.instance_ids:
-            return _error('Select the images to search in first, then use the selection\'s Execute.')
-        if (problem := self._check_session()) is not None:
-            return problem
-        search = self._text_search()
+    def _search_values(self, context, name):
+        """The scores of the last semantic search Panoptic ran (its search bar): not searched again here."""
+        search = self.recorder.searches.latest()
         if search is None:
-            return _error('No semantic search: install PanopticML and compute its vectors first.')
-        result = search(ActionContext(instance_ids=context.instance_ids), vec_type=vec_type, text=text,
-                        min_similarity=min_similarity)
-        if result.notifs and not result.groups:
-            return result
-        name = (dimension or '').strip() or f'semantic_search_{text}'
-        values = {}
-        for group in result.groups or []:
-            scores = group.scores.values if group.scores else []
-            for sha1, score in zip(group.sha1s or [], scores):
-                values[sha1] = {name: round(float(score), 3)}
-        return self._send(context, values, folder, add_missing, f'scores as "{name}"')
+            raise ArvestError('No semantic search yet: run one in the search bar (Semantic), then send again.')
+        name = name or f'semantic_search_{search["text"]}'
+        wanted = {i.sha1 for i in self.project.get_instances(id=context.instance_ids)}
+        values = {s: {name: round(v, 3)} for s, v in search['scores'].items() if s in wanted}
+        if not values:
+            raise ArvestError(f'The search "{search["text"]}" gave no score to the selected images.')
+        return values, f'the scores of "{search["text"]}" as "{name}"'
 
-    def _text_search(self):
-        """The semantic search Panoptic's search bar uses (PanopticML's search_by_text), as a function."""
-        actions = self.project._actions.actions
-        found = [a for fid, a in actions.items() if fid.endswith('.search_by_text')
-                 and 'text_search' in (a.description.hooks or [])]
-        return found[0]._fn if found else None
-
-    def send_map_positions(self, context: ActionContext, map_name: str = '', x_dimension: str = '',
-                           y_dimension: str = '', folder: str = 'Panoptic', add_missing: bool = True) -> ActionResult:
-        """Send each image's position in a spatial view to Arvest: x and y as the view shows them (grid: column and row; y grows upward)
-        @map_name: the map (empty: the one a spatial view shows)
-        @x_dimension: name of the data field for x (empty: the map's name and _x)
-        @y_dimension: name of the data field for y (empty: the map's name and _y)
-        @folder: Arvest folder for the images not in Arvest yet
-        @add_missing: add the images that are not in Arvest yet as documents (else they are skipped)
-        """
-        if not context.instance_ids:
-            return _error('Select the images to send first, then use the selection\'s Execute.')
-        if (problem := self._check_session()) is not None:
-            return problem
+    def _map_values(self, context, map_name, name):
         maps = {m.id: m for m in self.project.get_maps()}
         views = [v for v in bridge.spatial_views(self.project.base_path) if v['map'] in maps]
-        map_name = (map_name or '').strip()
         if map_name:
             chosen = [m for m in maps.values() if m.name == map_name]
             if not chosen:
-                return _error(f'No map named "{map_name}". Maps: {", ".join(m.name for m in maps.values()) or "none"}.')
+                raise ArvestError(f'No map named "{map_name}". Maps: {", ".join(m.name for m in maps.values()) or "none"}.')
             the_map = chosen[0]
             view = next((v for v in views if v['map'] == the_map.id), {})
         else:
             shown = list(dict.fromkeys(v['map'] for v in views))
             if not shown:
-                return _error('No spatial view shows a map: open one, or give the map\'s name.')
+                raise ArvestError('No spatial view shows a map: open one, or give the map\'s name.')
             if len(shown) > 1:
-                return _error('Several spatial views show different maps: give the map\'s name '
-                              f'({", ".join(maps[i].name for i in shown)}).')
+                raise ArvestError('Spatial views show different maps: give the map\'s name '
+                                  f'({", ".join(maps[i].name for i in shown)}).')
             the_map = maps[shown[0]]
             view = next(v for v in views if v['map'] == the_map.id)
         data = list(the_map.data or [])
@@ -260,12 +265,12 @@ class ArvestPlugin(APlugin):
             data = [sha1_of.get(v, v) if k % 3 == 0 else v for k, v in enumerate(data)]
         positions = bridge.map_positions(data, view.get('layout', 'scatter'),
                                          view.get('density', bridge.DEFAULT_GRID_DENSITY), view.get('spread', 1))
-        x_name = (x_dimension or '').strip() or f'{the_map.name}_x'
-        y_name = (y_dimension or '').strip() or f'{the_map.name}_y'
+        base = name or the_map.name
+        x_name, y_name = f'{base}_x', f'{base}_y'
         wanted = {i.sha1 for i in self.project.get_instances(id=context.instance_ids)}
         values = {s: {x_name: x, y_name: y} for s, (x, y) in positions.items() if s in wanted}
         layout = 'grid cells' if view.get('layout') == 'grid' else 'map coordinates'
-        return self._send(context, values, folder, add_missing, f'{the_map.name} ({layout}) as "{x_name}", "{y_name}"')
+        return values, f'{the_map.name} ({layout}) as "{x_name}", "{y_name}"'
 
     # ------------------------------------------------------------------ the project's side
 
