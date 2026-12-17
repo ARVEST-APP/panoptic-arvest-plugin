@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import threading
+import time
 import webbrowser
 from enum import Enum
 from pathlib import Path
@@ -14,6 +15,7 @@ from panoptic.core.plugin.plugin import APlugin
 from panoptic.core.task.task import Task
 from panoptic.models.action_models import ActionContext, ActionResult, Notif, NotifType, PropertyId
 
+from . import arrange
 from . import panoptic_bridge as bridge
 from . import recorder
 from .arvest_session import SHA1_MARK, ArvestError, get_session
@@ -53,6 +55,18 @@ class Source(Enum):
     map = 'Spatial view position'
 
 
+class Layout(Enum):
+    """How Open as Arvest project places the documents."""
+    auto = 'Automatic'
+    map = 'As in the spatial view'
+    clusters = 'By cluster'
+    group = 'In one group'
+
+
+#: The playground's group colours (its workspace_editor/group.js)
+GROUP_COLOURS = ['#800080', '#e4572e', '#f0a202', '#2e9e5b', '#1f7a8c', '#3d5a80', '#c2185b', '#6d4c41']
+
+
 def _error(message: str) -> ActionResult:
     return ActionResult(notifs=[Notif(type=NotifType.ERROR, name='Arvest', message=message)])
 
@@ -61,7 +75,8 @@ class ArvestPlugin(APlugin):
     """Your Arvest (arvest.app) account in Panoptic. "Open Arvest" (below) opens a page to connect, browse your
     photo documents and add some to this project. "Send to Arvest" (the selection bar's Execute) writes, in the
     selected images' Arvest documents' data: their clusters, a property, the scores of the last semantic search,
-    or their positions in the spatial view."""
+    or their positions in the spatial view. "Open as Arvest project" opens them in Arvest's project editor, placed
+    as in the spatial view, or by cluster."""
 
     def __init__(self, name: str, project, plugin_path: str):
         super().__init__(name=name, project=project, plugin_path=plugin_path)
@@ -75,6 +90,9 @@ class ArvestPlugin(APlugin):
         self._action(self.send_to_arvest, ['execute'], 'Send to Arvest', visible_if={
             'property': {'source': [Source.property.value]},
             'map_name': {'source': [Source.map.value]},
+        })
+        self._action(self.open_as_project, ['execute'], 'Open as Arvest project', visible_if={
+            'map_name': {'layout': [Layout.auto.value, Layout.map.value]},
         })
 
     def _sha1s_of(self, instance_ids) -> dict:
@@ -241,7 +259,9 @@ class ArvestPlugin(APlugin):
             raise ArvestError(f'The search "{search["text"]}" gave no score to the selected images.')
         return values, f'the scores of "{search["text"]}" as "{name}"'
 
-    def _map_values(self, context, map_name, name):
+    def _view_positions(self, map_name, required=True):
+        """(map, view, sha1 -> (x, y)) of the spatial view shown (or of the map named); None, or an error when
+        `required`, when there is none."""
         maps = {m.id: m for m in self.project.get_maps()}
         views = [v for v in bridge.spatial_views(self.project.base_path) if v['map'] in maps]
         if map_name:
@@ -253,6 +273,8 @@ class ArvestPlugin(APlugin):
         else:
             shown = list(dict.fromkeys(v['map'] for v in views))
             if not shown:
+                if not required:
+                    return None
                 raise ArvestError('No spatial view shows a map: open one, or give the map\'s name.')
             if len(shown) > 1:
                 raise ArvestError('Spatial views show different maps: give the map\'s name '
@@ -265,12 +287,73 @@ class ArvestPlugin(APlugin):
             data = [sha1_of.get(v, v) if k % 3 == 0 else v for k, v in enumerate(data)]
         positions = bridge.map_positions(data, view.get('layout', 'scatter'),
                                          view.get('density', bridge.DEFAULT_GRID_DENSITY), view.get('spread', 1))
+        return the_map, view, positions
+
+    def _map_values(self, context, map_name, name):
+        the_map, view, positions = self._view_positions(map_name)
         base = name or the_map.name
         x_name, y_name = f'{base}_x', f'{base}_y'
         wanted = {i.sha1 for i in self.project.get_instances(id=context.instance_ids)}
         values = {s: {x_name: x, y_name: y} for s, (x, y) in positions.items() if s in wanted}
         layout = 'grid cells' if view.get('layout') == 'grid' else 'map coordinates'
         return values, f'{the_map.name} ({layout}) as "{x_name}", "{y_name}"'
+
+    # ------------------------------------------------------------------ Execute: a project in Arvest
+
+    def open_as_project(self, context: ActionContext, layout: Layout = Layout.auto, map_name: str = '',
+                        title: str = '', folder: str = 'Panoptic', add_missing: bool = True) -> ActionResult:
+        """Open the selected images in Arvest's project editor, placed as Panoptic shows them. It makes a project in your account
+        @layout: Automatic: as in the spatial view when one is shown, else by cluster when they are clustered, else in one group
+        @map_name: the map, if spatial views show different ones (empty: the one shown)
+        @title: the project's title (empty: this Panoptic project's name and the date)
+        @folder: Arvest folder for the images not in Arvest yet
+        @add_missing: add the images that are not in Arvest yet as documents (else they are left out)
+        """
+        if not context.instance_ids:
+            return _error('Select the images first, then use Execute in the selection bar.')
+        if (problem := self._check_session()) is not None:
+            return problem
+        layout = Layout(layout)
+        instances = self.project.get_instances(id=context.instance_ids)
+        wanted = {i.sha1 for i in instances}
+        plan = {'mode': 'group'}
+        try:
+            if layout in (Layout.auto, Layout.map):
+                got = self._view_positions((map_name or '').strip(), required=layout == Layout.map)
+                if got is not None:
+                    the_map, view, positions = got
+                    positions = {s: p for s, p in positions.items() if s in wanted}
+                    if positions:
+                        plan = {'mode': 'map', 'positions': positions, 'grid': view.get('layout') == 'grid',
+                                'what': f'as in the spatial view ({the_map.name})'}
+                    elif layout == Layout.map:
+                        raise ArvestError(f'None of the selected images is on the map {the_map.name}.')
+            if plan['mode'] == 'group' and layout in (Layout.auto, Layout.clusters):
+                clusters = self.recorder.clusters.values(context.instance_ids)
+                if clusters:
+                    sha1_of = {i.id: i.sha1 for i in instances}
+                    by_sha1 = {}
+                    for iid, number in clusters.items():
+                        by_sha1.setdefault(sha1_of[iid], number)
+                    plan = {'mode': 'clusters', 'clusters': by_sha1, 'what': 'by cluster'}
+                elif layout == Layout.clusters:
+                    raise ArvestError('None of the selected images is in a cluster: cluster them in Panoptic first.')
+        except ArvestError as e:
+            return _error(str(e))
+        plan.setdefault('what', 'in one group')
+        name = bridge.find_project(self.project.base_path)[1] or 'Panoptic'
+        title = (title or '').strip() or f'{name} (Panoptic, {time.strftime("%Y-%m-%d %H:%M")})'
+        task = self.project.add_task(ProjectTask(self, context.instance_ids, plan, title, (folder or '').strip(' /'),
+                                                 add_missing))
+        return ActionResult(task_id=task.id)
+
+    def aspects_of(self, sha1s) -> dict:
+        """sha1 -> width / height, from the size Panoptic read of each image file."""
+        out = {}
+        for f in self.project.get_files():
+            if f.sha1 in sha1s and f.sha1 not in out and getattr(f, 'width', None) and getattr(f, 'height', None):
+                out[f.sha1] = f.width / f.height
+        return out
 
     # ------------------------------------------------------------------ the project's side
 
@@ -357,17 +440,16 @@ class DownloadTask(Task):
             self.set_step('Downloaded, not imported', f'Panoptic did not give the project: add {self.plugin.root} as a local folder')
 
 
-class SendTask(Task):
-    """Adds the images missing from Arvest (when asked), then merges their values into their documents' data."""
+class ArvestTask(Task):
+    """A task that needs the selected images' documents in Arvest: finds them, and adds the missing ones
+    (when asked) as documents of the account."""
 
-    def __init__(self, plugin: ArvestPlugin, instance_ids: list, values: dict, folder: str, add_missing: bool, what: str):
+    def __init__(self, plugin, instance_ids: list, folder: str, add_missing: bool):
         super().__init__()
         self.plugin = plugin
         self.instance_ids = instance_ids
-        self.values = values        # sha1 -> {data field: value}
         self.folder = folder
         self.add_missing = add_missing
-        self.name = f'Arvest: send {what}'
 
     def start(self):
         try:
@@ -375,7 +457,8 @@ class SendTask(Task):
         except ArvestError as e:
             self.set_step('Stopped', str(e))
 
-    def _run(self):
+    def _documents(self):
+        """(file_of: sha1 -> file id, found: sha1 -> document, added, failed); None when cancelled."""
         project, session = self.plugin.project, self.plugin.session
         self.set_step('Reading Arvest')
         file_of = {}
@@ -395,7 +478,7 @@ class SendTask(Task):
                 refs = {h: reader.resolve_image_ref(h) for h in missing}
             for h in missing:
                 if self.is_cancelled():
-                    return
+                    return None
                 ref = refs.get(h) or {}
                 source = ref.get('path') if ref.get('kind') == 'local' else ref.get('url')
                 title = os.path.splitext(os.path.basename(names.get(file_of[h], '') or h))[0]
@@ -415,6 +498,23 @@ class SendTask(Task):
                 self.state.done += 1
                 self._notify()
             self.plugin._write_links(links)
+        return file_of, found, added, failed
+
+
+class SendTask(ArvestTask):
+    """Adds the images missing from Arvest (when asked), then merges their values into their documents' data."""
+
+    def __init__(self, plugin, instance_ids: list, values: dict, folder: str, add_missing: bool, what: str):
+        super().__init__(plugin, instance_ids, folder, add_missing)
+        self.values = values        # sha1 -> {data field: value}
+        self.name = f'Arvest: send {what}'
+
+    def _run(self):
+        session = self.plugin.session
+        got = self._documents()
+        if got is None:
+            return
+        file_of, found, added, failed = got
 
         # one write per document (a document of several pages takes its first image's values)
         todo = {}
@@ -445,3 +545,83 @@ class SendTask(Task):
         if failed:
             summary += f', {failed} failed'
         self.set_step('Done', summary)
+
+
+class ProjectTask(ArvestTask):
+    """Makes an Arvest project of the selected images' documents, placed as Panoptic shows them, and opens it
+    in Arvest's editor."""
+
+    def __init__(self, plugin, instance_ids: list, plan: dict, title: str, folder: str, add_missing: bool):
+        super().__init__(plugin, instance_ids, folder, add_missing)
+        self.plan = plan
+        self.title = title
+        self.name = f'Arvest: open as a project, {plan["what"]}'
+
+    def _run(self):
+        from arvestapi.project import new_workspace, document_item
+        got = self._documents()
+        if got is None:
+            return
+        file_of, found, added, failed = got
+        # one place per document (a document of several pages: its first image's)
+        order, seen = [], set()
+        for h in file_of:
+            doc = found.get(h)
+            if doc is not None and doc.id not in seen:
+                seen.add(doc.id)
+                order.append((h, doc))
+        if self.plan['mode'] == 'map':
+            order = [(h, d) for h, d in order if h in self.plan['positions']]
+        if not order:
+            self.set_step('Stopped', 'None of the selected images is in Arvest (tick Add missing to add them).')
+            return
+        self.set_step('Placing the documents', f'{len(order)} documents, {self.plan["what"]}')
+        aspects = self.plugin.aspects_of({h for h, _ in order})
+        ws = new_workspace('Main workspace')
+        groups = []
+
+        def item(doc, box):
+            it = document_item(box['x'], box['y'], box['width'], box['height'], doc.get_full_url())
+            it['fit_box'] = True
+            ws['items'].append(it)
+            return it['uuid']
+
+        if self.plan['mode'] == 'map':
+            boxes = arrange.as_in_view([self.plan['positions'][h] for h, _ in order],
+                                       [aspects.get(h) for h, _ in order], grid=self.plan['grid'])
+            for (h, doc), box in zip(order, boxes):
+                item(doc, box)
+        elif self.plan['mode'] == 'clusters':
+            by = {}
+            for h, doc in order:
+                by.setdefault(self.plan['clusters'].get(h), []).append((h, doc))
+            keys = sorted((k for k in by if k is not None), key=lambda k: [int(p) for p in str(k).split('.')])
+            if None in by:
+                keys.append(None)
+            blocks = arrange.tile_groups([[aspects.get(h) for h, _ in by[k]] for k in keys])
+            for n, (k, block) in enumerate(zip(keys, blocks)):
+                uuids = [item(doc, box) for (h, doc), box in zip(by[k], block)]
+                if k is not None:
+                    groups.append({'name': f'Cluster {k}', 'colour': GROUP_COLOURS[n % len(GROUP_COLOURS)],
+                                   'items': uuids, 'highlight': True})
+        else:
+            boxes = arrange.tile([aspects.get(h) for h, _ in order])
+            uuids = [item(doc, box) for (h, doc), box in zip(order, boxes)]
+            groups.append({'name': 'From Panoptic', 'colour': GROUP_COLOURS[0], 'items': uuids, 'highlight': True})
+        ws['groups'] = groups
+
+        self.set_step('Making the project', self.title)
+        content = {'name': self.title, 'description': 'Opened from Panoptic', 'authors': [], 'thumbnail_url': None,
+                   'workspaces': [ws], 'current_workspace': 0, 'documents': None}
+        project = self.plugin.session.client().create_project(title=self.title, description='Opened from Panoptic',
+                                                              user_workspace=content)
+        if project is None:
+            raise ArvestError('Arvest did not make the project.')
+        url = project.view_url()
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+        summary = f'{len(order)} documents ({added} added to Arvest'
+        summary += f', {failed} failed)' if failed else ')'
+        self.set_step('Done', f'{summary}: {url}')

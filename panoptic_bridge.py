@@ -87,7 +87,8 @@ def _plain(value):
 # ---------------------------------------------------------------------- spatial views
 
 def spatial_views(base_path) -> list:
-    """The spatial views of the project's tabs: [{"tab", "map", "layout", "density", "spread"}]."""
+    """The spatial views shown in the project's tabs (as Panoptic last saved them):
+    [{"tab", "map", "layout", "density", "spread"}]."""
     path = Path(base_path) / 'project.db'
     try:
         conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
@@ -105,7 +106,8 @@ def spatial_views(base_path) -> list:
             state = json.loads(state)
         except (TypeError, ValueError):
             continue
-        for view in state.get('views') or []:
+        shown = (state.get('views') or [])[:2 if state.get('splitView') else 1]   # the second only when split
+        for view in shown:
             options = view.get('mapOptions') or {}
             if view.get('type') == 'map' and options.get('selectedMap') is not None:
                 views.append({'tab': state.get('name') or '', 'map': options['selectedMap'],

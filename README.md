@@ -9,8 +9,9 @@ account. A plain plugin: it works with Panoptic as it is, with no change to Pano
 |---|---|---|
 | **Open Arvest** | Settings › Extensions › PanopticArvest | Opens a local page: connect to Arvest, browse your photo documents by folder, add some to the project (downloaded and imported, each linked to its Arvest document) |
 | **Send to Arvest** | Selection bar › Execute | Writes a value in the selected images' Arvest documents' data, from the **source** you choose: the clusters shown, a property, the scores of the last semantic search, or the positions in the spatial view |
+| **Open as Arvest project** | Selection bar › Execute | Opens the selected images in Arvest's project editor, placed as in the spatial view, or grouped by cluster, or in one group |
 
-Only the selected images are sent. Images not in Arvest yet are added to your account as
+Both act only on the selected images. Images not in Arvest yet are added to your account as
 documents first (optional). Values go into each document's data (Arvest's Data tab), under a
 name you choose; the document's other data is kept, and running again updates the values without
 adding duplicates.
@@ -26,7 +27,8 @@ Requires Panoptic (Python 3.10+). Semantic search scores need
 3. Cluster your images (a group's Cluster button), or run a semantic search, or open a spatial view.
 4. Select images (to take a whole cluster, the round check left of its name), then **Execute** in
    the selection bar › **Send to Arvest**, choose the source and the data name, and run it.
-5. In Arvest, each document's Data tab shows the value.
+   In Arvest, each document's Data tab shows the value.
+5. Or **Execute** › **Open as Arvest project**: Arvest's editor opens with the documents in place.
 
 ## Adding from Arvest
 
@@ -71,10 +73,32 @@ from Arvest or added by this plugin. Progress shows in Panoptic's tasks; the las
 many were added, updated, unchanged, not in Arvest or failed.
 
 **Use the selection bar's Execute** (top right, next to the number of selected images). Panoptic
-also lists Send to Arvest in the Execute of a group's line: a plugin cannot choose between the
+also lists these functions in the Execute of a group's line: a plugin cannot choose between the
 two. That one is for clustering: Panoptic sends every image of the group, then reports "the
 function returned no groups". To send a whole cluster, select it (the round check left of its
 name), then use the selection bar.
+
+## Opening as an Arvest project
+
+Select images, then **Execute** in the selection bar › **Open as Arvest project**. Arvest's project
+editor opens in your browser with their documents on its canvas:
+
+- **As in the spatial view**: placed as the spatial view shows them. In grid layout, each in its
+  cell; otherwise at the map's positions, spaced out just enough that no two cover each other.
+- **By cluster**: each cluster laid out on its own, as a group of the workspace ("Cluster 3", in
+  the playground's colours), the clusters side by side. Images in no cluster come last, ungrouped.
+- **In one group**: in rows, as one group, "From Panoptic".
+- **Automatic** (the default): as in the spatial view when a spatial view is shown (and has the
+  images), else by cluster when they are clustered, else in one group.
+
+Each document is a box of its image's shape, as the playground's own "Open in a project" places
+them (its `arrange.js`, ported), fitted to the document once it opens. A document of several
+pages takes the place of its first image. As with sending, images not in Arvest yet are added
+first (untick *Add missing* to leave them out).
+
+It makes a project in your account (titled with this Panoptic project's name and the date, or the
+title you give): the live Arvest editor only opens saved projects. Delete it in Arvest if you do
+not keep it.
 
 ## Install
 
@@ -104,7 +128,8 @@ cannot make your browser send them).
 
 ## Files
 
-- `plugin.py`: the plugin, its two actions (Open Arvest, Send to Arvest), the download and send tasks.
+- `plugin.py`: the plugin, its actions (Open Arvest, Send to Arvest, Open as Arvest project) and their tasks.
+- `arrange.py`: where documents go in a project (the playground's `arrange.js`, ported).
 - `recorder.py`: keeps what Panoptic's clusterings and semantic searches returned.
 - `web.py`, `page.html`: the Arvest page.
 - `panoptic_bridge.py`: what the plugin reads from Panoptic beyond the plugin interface (the
