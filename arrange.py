@@ -5,8 +5,9 @@ made with the playground's "Open in a project".
 - Each document gets a box of its image's shape, its longest side DOC_SIDE; the editor then fits the box
   to the document exactly (`fit_box`).
 - `tile`: rows of equal height, filled to a width that makes the whole roughly square.
-- `as_in_view`: the spatial view's picture kept (y turned down, as screens count it), the documents as
-  far apart as they need not to cover each other.
+- `as_in_view`: the spatial view's picture (y turned down, as screens count it), brought together: a
+  grid without its empty rows and columns; a scatter normalized (outliers pulled in, empty stretches
+  closed up) to a canvas the documents fill, then boxes that still cover each other pushed apart.
 - `tile_groups`: each cluster tiled on its own, the clusters in rows, apart.
 """
 import math
@@ -105,43 +106,79 @@ def _corners(boxes, x0=0, y0=0):
              'width': b['width'], 'height': b['height']} for b in boxes]
 
 
+#: How much of the canvas the documents of a spatial view cover, roughly, once brought together
+FILL = 0.5
+#: Each axis: this much of a point's place comes from its rank (the empty stretches of a map close up),
+#: the rest from where it really is (its clumps stay clumps)
+RANK_WEIGHT = 0.5
+
+
+def _quantile(sorted_values, q):
+    if not sorted_values:
+        return 0
+    i = (len(sorted_values) - 1) * q
+    lo, hi = math.floor(i), math.ceil(i)
+    return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * (i - lo)
+
+
+def _normalize_axis(values):
+    """Values brought to about 0..1: the middle 90% of them spread over 0..1 (a few far ones cannot
+    stretch the rest), blended with their rank (empty stretches close up), the far ones pulled to the edge."""
+    n = len(values)
+    if n == 1:
+        return [0.5]
+    ordered = sorted(values)
+    lo, hi = _quantile(ordered, 0.05), _quantile(ordered, 0.95)
+    if hi - lo < 1e-12:
+        lo, hi = ordered[0], ordered[-1]
+    width = hi - lo if hi - lo > 1e-12 else 1
+    rank = {}
+    for r, i in enumerate(sorted(range(n), key=lambda i: values[i])):
+        rank[i] = r / (n - 1)
+    out = []
+    for i, v in enumerate(values):
+        linear = _clamp((v - lo) / width, -0.1, 1.1)
+        out.append((1 - RANK_WEIGHT) * linear + RANK_WEIGHT * rank[i])
+    return out
+
+
+def _compact_ranks(values):
+    """Grid cells: the columns (or rows) used, numbered 0, 1, 2… in their order (the empty ones go)."""
+    used = {v: n for n, v in enumerate(sorted(set(values)))}
+    return [used[v] for v in values]
+
+
 def as_in_view(points, aspects, grid=False, side=DOC_SIDE, gap=GAP):
-    """The spatial view's layout: `points` [(x, y)] as Panoptic has them (y up). In a grid, a cell becomes a
-    document's place; otherwise the distances grow until the documents, at their median distance from
-    their nearest neighbour, are side by side; boxes that would still cover each other are pushed apart."""
+    """The spatial view's layout, brought together: `points` [(x, y)] as Panoptic has them (y up).
+
+    - Grid: each document in its cell, the empty rows and columns left out.
+    - Otherwise: each axis normalized (_normalize_axis), the whole scaled so the documents cover about
+      FILL of the canvas, its shape the view's (at most twice as wide as high, or the reverse); boxes that
+      still cover each other are pushed apart."""
     if not points:
         return []
-    if grid:
-        k = side + gap
-    else:
-        k = (side + gap) / max(_median_nearest(points), 1e-9)
+    cell = side + gap
     boxes = []
-    for (x, y), a in zip(points, aspects):
+    if grid:
+        cols = _compact_ranks([x for x, _ in points])
+        rows = _compact_ranks([-y for _, y in points])   # y up in Panoptic, down on the canvas
+        for c, r, a in zip(cols, rows, aspects):
+            w, h = box_of(a, side)
+            boxes.append({'cx': c * cell, 'cy': r * cell, 'width': w, 'height': h})
+        return _corners(boxes)
+    xs = _normalize_axis([x for x, _ in points])
+    ys = _normalize_axis([-y for _, y in points])
+    span_x = (max(x for x, _ in points) - min(x for x, _ in points)) or 1
+    span_y = (max(y for _, y in points) - min(y for _, y in points)) or 1
+    ratio = _clamp(span_x / span_y, 0.5, 2)
+    area = len(points) * cell * cell / FILL
+    width, height = math.sqrt(area * ratio), math.sqrt(area / ratio)
+    for x, y, a in zip(xs, ys, aspects):
         w, h = box_of(a, side)
-        boxes.append({'cx': x * k, 'cy': -y * k, 'width': w, 'height': h})
-    if not grid:
-        spread(boxes, gap)
-        if len(boxes) <= SEPARATE_UP_TO:
-            separate(boxes, gap)
+        boxes.append({'cx': x * width, 'cy': y * height, 'width': w, 'height': h})
+    if len(boxes) <= SEPARATE_UP_TO:
+        separate(boxes, gap)
     return _corners(boxes)
-
-
-def _median_nearest(points):
-    if len(points) < 2:
-        return 1
-    sample = points if len(points) <= 600 else points[::max(1, len(points) // 600)]
-    nearest = []
-    for i, (x, y) in enumerate(sample):
-        best = math.inf
-        for j, (u, v) in enumerate(points):
-            if (u, v) != (x, y):
-                best = min(best, math.hypot(u - x, v - y))
-        if best < math.inf:
-            nearest.append(best)
-    if not nearest:
-        return 1
-    nearest.sort()
-    return nearest[len(nearest) // 2]
 
 
 def tile_groups(groups_aspects, side=DOC_SIDE, gap=GAP):

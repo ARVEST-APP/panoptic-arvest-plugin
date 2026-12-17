@@ -83,8 +83,12 @@ name), then use the selection bar.
 Select images, then **Execute** in the selection bar › **Open as Arvest project**. Arvest's project
 editor opens in your browser with their documents on its canvas:
 
-- **As in the spatial view**: placed as the spatial view shows them. In grid layout, each in its
-  cell; otherwise at the map's positions, spaced out just enough that no two cover each other.
+- **As in the spatial view**: placed as the spatial view shows them, brought together so they are
+  not far apart. In grid layout, each in its cell, the empty rows and columns left out. Otherwise
+  the map's positions are normalized: far-off images pulled in, the empty stretches between clumps
+  closed up (each axis half its real position, half its rank), the whole fitted to a canvas the
+  documents fill, then pushed apart where they would cover each other. Neighbours on the map stay
+  neighbours, but distances are not kept exactly.
 - **By cluster**: each cluster laid out on its own, as a group of the workspace ("Cluster 3", in
   the playground's colours), the clusters side by side. Images in no cluster come last, ungrouped.
 - **In one group**: in rows, as one group, "From Panoptic".
@@ -95,6 +99,10 @@ Each document is a box of its image's shape, as the playground's own "Open in a 
 them (its `arrange.js`, ported), fitted to the document once it opens. A document of several
 pages takes the place of its first image. As with sending, images not in Arvest yet are added
 first (untick *Add missing* to leave them out).
+
+The project is saved already framed (zoomed out on all its documents), and the editor opens once
+Arvest gives the project back as made, a couple of seconds later: opened at once, the editor
+could show it before it was all there, without zooming out.
 
 It makes a project in your account (titled with this Panoptic project's name and the date, or the
 title you give): the live Arvest editor only opens saved projects. Delete it in Arvest if you do

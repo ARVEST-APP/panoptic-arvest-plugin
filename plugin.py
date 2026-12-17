@@ -547,6 +547,28 @@ class SendTask(ArvestTask):
         self.set_step('Done', summary)
 
 
+#: The editor's view, roughly (a laptop's browser, its side panels closed), to frame the documents in
+VIEW_WIDTH, VIEW_HEIGHT, VIEW_MARGIN = 1280, 720, 60
+#: After Arvest has the project, before the editor opens it
+OPEN_DELAY = 2.0
+SAVED_WAIT = 15.0
+
+
+def _framing(items) -> dict:
+    """The zoom and position that show every document at once when the editor opens the workspace
+    (screen = world × zoom + translate), as the editor's own "show all" would."""
+    if not items:
+        return {}
+    left = min(i['x'] for i in items)
+    top = min(i['y'] for i in items)
+    right = max(i['x'] + i['width'] for i in items)
+    bottom = max(i['y'] + i['height'] for i in items)
+    zoom = min((VIEW_WIDTH - 2 * VIEW_MARGIN) / max(right - left, 1), (VIEW_HEIGHT - 2 * VIEW_MARGIN) / max(bottom - top, 1), 1)
+    return {'world_zoom': zoom,
+            'world_translate_x': VIEW_WIDTH / 2 - (left + right) / 2 * zoom,
+            'world_translate_y': VIEW_HEIGHT / 2 - (top + bottom) / 2 * zoom}
+
+
 class ProjectTask(ArvestTask):
     """Makes an Arvest project of the selected images' documents, placed as Panoptic shows them, and opens it
     in Arvest's editor."""
@@ -609,6 +631,7 @@ class ProjectTask(ArvestTask):
             uuids = [item(doc, box) for (h, doc), box in zip(order, boxes)]
             groups.append({'name': 'From Panoptic', 'colour': GROUP_COLOURS[0], 'items': uuids, 'highlight': True})
         ws['groups'] = groups
+        ws.update(_framing(ws['items']))
 
         self.set_step('Making the project', self.title)
         content = {'name': self.title, 'description': 'Opened from Panoptic', 'authors': [], 'thumbnail_url': None,
@@ -617,6 +640,8 @@ class ProjectTask(ArvestTask):
                                                               user_workspace=content)
         if project is None:
             raise ArvestError('Arvest did not make the project.')
+        self.set_step('Opening the project', self.title)
+        self._wait_until_saved(project.id, len(ws['items']))
         url = project.view_url()
         try:
             webbrowser.open(url)
@@ -625,3 +650,20 @@ class ProjectTask(ArvestTask):
         summary = f'{len(order)} documents ({added} added to Arvest'
         summary += f', {failed} failed)' if failed else ')'
         self.set_step('Done', f'{summary}: {url}')
+
+    def _wait_until_saved(self, project_id, items: int):
+        """Until Arvest gives back the project as made (its documents, its own id: the second save), then a
+        moment more: opened earlier, the editor showed it before it was all there, and did not zoom out."""
+        client = self.plugin.session.client()
+        deadline = time.time() + SAVED_WAIT
+        while time.time() < deadline:
+            try:
+                p = client.get_project(project_id)
+                content = (p.user_workspace or {}) if p else {}
+                ws = (content.get('workspaces') or [{}])[0]
+                if content.get('project_id') is not None and len(ws.get('items') or []) == items:
+                    break
+            except Exception:
+                pass
+            time.sleep(1)
+        time.sleep(OPEN_DELAY)
